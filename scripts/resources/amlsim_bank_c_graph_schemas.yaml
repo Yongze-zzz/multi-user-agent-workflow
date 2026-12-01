@@ -1,0 +1,55 @@
+datasets:
+- description: IBM AMLSim v2.1 bank_c synthetic transaction graph.
+  name: transactions.csv
+  create_time: '2026-11-24 22:56:27'
+  graph_status: completed
+  schema:
+    edge:
+    - attribute_fields:
+      - tran_id
+      - tx_type
+      - base_amt
+      - tran_timestamp
+      - is_sar
+      - alert_id
+      format: csv
+      label_field: is_sar
+      path: ../../data/AMLSimBankC/graph/transactions.csv
+      original_path: ../../data/AMLSimBankC/graph/transactions.csv
+      source_field: orig_acct
+      target_field: bene_acct
+      type: transfer
+      weight_field: base_amt
+    graph:
+      directed: true
+      heterogeneous: false
+      multigraph: true
+      weighted: true
+    graph_store_info:
+      backend: local_csv
+      edge_count: 222260
+      space_name: AMLSimBankC
+      status: success
+      version: v2.1-bank_c
+      vertex_count: 10000
+    vertex:
+    - attribute_fields:
+      - dsply_nm
+      - type
+      - acct_stat
+      - acct_rptng_crncy
+      - branch_id
+      - open_dt
+      - close_dt
+      - initial_deposit
+      - tx_behavior_id
+      - bank_id
+      - country
+      format: csv
+      id_field: acct_id
+      label_field: prior_sar_count
+      path: ../../data/AMLSimBankC/graph/accounts.csv
+      original_path: ../../data/AMLSimBankC/graph/accounts.csv
+      query_field: acct_id
+      type: account
+  type: graph
