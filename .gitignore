@@ -158,6 +158,7 @@ node_modules
 # YiGraph source tree.
 results/
 remote-bundle/
+.experiment-assets/
 *.tar.gz
 *.zip
 *.pptx

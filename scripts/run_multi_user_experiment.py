@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the per-user CPU/MPS resource-group experiment for Introduction Figure 1."""
+"""Run the finite multi-user CPU/GPU experiment on one shared GPU."""
 
 from __future__ import annotations
 
@@ -23,27 +23,22 @@ from typing import Any, Iterable
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PYTHON = PROJECT_ROOT / ".venv/bin/python"
 RUNNER = PROJECT_ROOT / "scripts/run_continuous_multi_user.py"
-DEFAULT_ROOT = PROJECT_ROOT / "results/grouped-figure1-ctx8k-20261130"
-DEFAULT_WORKLOAD = (
-    PROJECT_ROOT / "results/continuous-multi-user-v12b-local-20261129/workload.json"
-)
-DEFAULT_SNAPSHOT = (
-    PROJECT_ROOT
-    / "results/cpu-gpu-scheduling-baseline-20261129/e2e-paired-v9/graph-snapshot"
-)
-DEFAULT_MODELS = Path("/home/hdd/yongze/yigraph-workspace/ollama-v12/models")
-DEFAULT_NLTK_DATA = Path("/home/hdd/yongze/yigraph-workspace/cache/nltk")
+DEFAULT_ASSET_ROOT = Path(
+    os.environ.get("YIGRAPH_EXPERIMENT_ASSETS", PROJECT_ROOT / ".experiment-assets")
+).expanduser()
+DEFAULT_ROOT = PROJECT_ROOT / "results/grouped-figure1-single-gpu"
+DEFAULT_WORKLOAD = DEFAULT_ASSET_ROOT / "workload.json"
+DEFAULT_SNAPSHOT = DEFAULT_ASSET_ROOT / "graph-snapshot"
+DEFAULT_MODELS = DEFAULT_ASSET_ROOT / "ollama-models"
+DEFAULT_NLTK_DATA = DEFAULT_ASSET_ROOT / "nltk"
+DEFAULT_EMBED_MODEL = DEFAULT_ASSET_ROOT / "bge-large-en-v1.5"
+DEFAULT_AMLSIM_GRAPH = DEFAULT_ASSET_ROOT / "amlsim-bankc" / "graph"
 DEFAULT_MODEL = "qwen3:4b-instruct-2507-q4_K_M"
 DEFAULT_PLANNER_NUM_PREDICT = 768
 DEFAULT_HISTORY_NUM_PREDICT = 768
 DEFAULT_FINAL_ANSWER_NUM_PREDICT = 512
-DEFAULT_GPU_UUID = "GPU-3f8ac26d-3ebf-faff-17b4-08cd766a4764"
-DEFAULT_GPU_UUIDS = (
-    "GPU-3f8ac26d-3ebf-faff-17b4-08cd766a4764",
-    "GPU-3189062c-2d1f-bf65-d48e-8b48491e08b3",
-    "GPU-25553856-0df1-8e12-e1b7-668849146267",
-    "GPU-fea3f3c7-d52f-b315-4926-ed1592a80eae",
-)
+DEFAULT_GPU_UUID = "auto"
+DEFAULT_GPU_UUIDS: tuple[str, ...] = ()
 STATIC_PLACEMENTS = {
     "cc": ("cpu", "cpu"),
     "cg": ("cpu", "cuda"),
@@ -148,49 +143,90 @@ def _validate_figure1_workload(path: Path) -> None:
             )
 
 
-def _balanced_cpu_groups(users: int) -> list[tuple[int, ...]]:
-    """Split physical CPU ids 0-31 evenly while balancing both sockets."""
+def _parse_cpu_ids(value: str) -> set[int]:
+    result: set[int] = set()
+    for part in value.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        if "-" in item:
+            first_text, last_text = item.split("-", 1)
+            first, last = int(first_text), int(last_text)
+            if first < 0 or last < first:
+                raise ValueError(f"invalid CPU range: {item}")
+            result.update(range(first, last + 1))
+        else:
+            cpu = int(item)
+            if cpu < 0:
+                raise ValueError(f"invalid CPU id: {item}")
+            result.add(cpu)
+    if not result:
+        raise ValueError("CPU id list is empty")
+    return result
+
+
+def _cpu_topology(cpu_spec: str = "auto") -> dict[int, tuple[int, ...]]:
+    """Choose one allowed logical CPU for every physical core, grouped by socket."""
+
+    allowed = set(os.sched_getaffinity(0))
+    requested = allowed if cpu_spec == "auto" else _parse_cpu_ids(cpu_spec)
+    unavailable = requested.difference(allowed)
+    if unavailable:
+        raise ValueError(f"requested CPUs are outside the process affinity: {sorted(unavailable)}")
+
+    chosen: dict[tuple[int, int], int] = {}
+    for cpu in sorted(requested):
+        topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+        try:
+            socket = int((topology / "physical_package_id").read_text().strip())
+            core = int((topology / "core_id").read_text().strip())
+        except (OSError, ValueError) as exception:
+            raise RuntimeError(f"cannot read CPU topology for logical CPU {cpu}") from exception
+        chosen.setdefault((socket, core), cpu)
+
+    by_socket: dict[int, list[int]] = {}
+    for (socket, _core), cpu in sorted(chosen.items()):
+        by_socket.setdefault(socket, []).append(cpu)
+    result = {socket: tuple(cpus) for socket, cpus in sorted(by_socket.items())}
+    if not result:
+        raise RuntimeError("no usable physical CPUs were discovered")
+    return result
+
+
+def _balanced_cpu_groups(
+    users: int, socket_cpu_ids: dict[int, tuple[int, ...]]
+) -> list[tuple[int, ...]]:
+    """Split physical cores equally while giving every user cores from each socket."""
 
     if users not in {1, 2, 4}:
         raise ValueError("the frozen Figure 1 suite supports N=1,2,4")
-    socket_zero = list(range(0, 20))
-    socket_one = list(range(20, 32))
-
-    def split(values: list[int]) -> list[list[int]]:
+    groups: list[list[int]] = [[] for _ in range(users)]
+    for socket, values in sorted(socket_cpu_ids.items()):
         size, remainder = divmod(len(values), users)
-        chunks: list[list[int]] = []
-        offset = 0
+        if remainder:
+            raise ValueError(
+                f"socket {socket} has {len(values)} physical cores, which cannot be "
+                f"split equally across {users} users"
+            )
         for index in range(users):
-            width = size + (1 if index < remainder else 0)
-            chunks.append(values[offset : offset + width])
-            offset += width
-        return chunks
+            groups[index].extend(values[index * size : (index + 1) * size])
 
-    left = split(socket_zero)
-    right = split(socket_one)
-    groups = [tuple(left[index] + right[index]) for index in range(users)]
-    if sorted(cpu for group in groups for cpu in group) != list(range(32)):
-        raise AssertionError("CPU resource groups must cover physical CPUs 0-31 exactly once")
-    if len({len(group) for group in groups}) != 1:
+    frozen = [tuple(group) for group in groups]
+    flattened = [cpu for group in frozen for cpu in group]
+    expected = sorted(cpu for values in socket_cpu_ids.values() for cpu in values)
+    if sorted(flattened) != expected or len(flattened) != len(set(flattened)):
+        raise AssertionError("CPU resource groups must be disjoint and cover the budget")
+    if len({len(group) for group in frozen}) != 1:
         raise AssertionError("CPU resource groups must be equal-sized")
-    return groups
+    return frozen
 
 
-def _whole_gpu_cpu_groups(users: int) -> list[tuple[int, ...]]:
-    """Use 32 physical cores while keeping N=2/4 groups GPU-NUMA local."""
+def _whole_gpu_cpu_groups(
+    users: int, socket_cpu_ids: dict[int, tuple[int, ...]]
+) -> list[tuple[int, ...]]:
+    """Use the same topology-aware physical-core split in whole-GPU mode."""
 
-    if users == 1:
-        return [tuple(range(0, 16)) + tuple(range(20, 36))]
-    if users == 2:
-        return [tuple(range(0, 16)), tuple(range(20, 36))]
-    if users == 4:
-        return [
-            tuple(range(0, 8)),
-            tuple(range(8, 16)),
-            tuple(range(20, 28)),
-            tuple(range(28, 36)),
-        ]
-    raise ValueError("the frozen Figure 1 suite supports N=1,2,4")
+    return _balanced_cpu_groups(users, socket_cpu_ids)
 
 
 def _whole_gpu_assignments(
@@ -665,11 +701,101 @@ def _case_summary(case: CaseSpec, case_dir: Path, groups: list[GroupSpec]) -> di
 def _nvidia_snapshot() -> dict[str, Any]:
     command = [
         "nvidia-smi",
-        "--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,driver_version",
+        "--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,driver_version,compute_cap",
         "--format=csv,noheader,nounits",
     ]
     result = subprocess.run(command, check=True, capture_output=True, text=True)
     return {"command": command, "rows": result.stdout.strip().splitlines()}
+
+
+def _nvidia_inventory() -> list[dict[str, Any]]:
+    command = [
+        "nvidia-smi",
+        "--query-gpu=index,uuid,name,memory.total,driver_version,compute_cap",
+        "--format=csv,noheader,nounits",
+    ]
+    result = subprocess.run(command, check=True, capture_output=True, text=True)
+    inventory: list[dict[str, Any]] = []
+    for line in result.stdout.splitlines():
+        parts = [part.strip() for part in line.split(",", 5)]
+        if len(parts) != 6:
+            continue
+        inventory.append(
+            {
+                "index": int(parts[0]),
+                "uuid": parts[1],
+                "name": parts[2],
+                "memory_total_mib": int(parts[3]),
+                "driver_version": parts[4],
+                "compute_capability": parts[5],
+            }
+        )
+    if not inventory:
+        raise RuntimeError("nvidia-smi did not report any GPU")
+    return inventory
+
+
+def _detect_sm_count(gpu_uuid: str) -> int:
+    env = _clean_environment()
+    env["CUDA_VISIBLE_DEVICES"] = gpu_uuid
+    result = subprocess.run(
+        [
+            str(PYTHON),
+            "-c",
+            (
+                "import torch; "
+                "assert torch.cuda.is_available(), 'CUDA unavailable'; "
+                "print(torch.cuda.get_device_properties(0).multi_processor_count)"
+            ),
+        ],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return int(result.stdout.strip().splitlines()[-1])
+
+
+def _resolve_gpu_configuration(args: argparse.Namespace) -> list[dict[str, Any]]:
+    inventory = _nvidia_inventory()
+    by_uuid = {row["uuid"]: row for row in inventory}
+    if args.resource_mode == "mps":
+        if args.gpu_uuid == "auto":
+            if len(inventory) != 1:
+                raise ValueError(
+                    "--gpu-uuid auto requires exactly one visible GPU; pass an explicit UUID"
+                )
+            args.gpu_uuid = inventory[0]["uuid"]
+        if args.gpu_uuid not in by_uuid:
+            raise ValueError(f"selected GPU is not visible: {args.gpu_uuid}")
+        selected = [by_uuid[args.gpu_uuid]]
+    else:
+        if not args.gpu_uuids:
+            if len(inventory) != 4:
+                raise ValueError(
+                    "whole-gpu auto selection requires exactly four visible GPUs"
+                )
+            args.gpu_uuids = [row["uuid"] for row in inventory]
+        if len(args.gpu_uuids) != 4 or len(set(args.gpu_uuids)) != 4:
+            raise ValueError("whole-gpu mode requires exactly four distinct GPU UUIDs")
+        missing = [uuid for uuid in args.gpu_uuids if uuid not in by_uuid]
+        if missing:
+            raise ValueError(f"selected GPUs are not visible: {missing}")
+        selected = [by_uuid[uuid] for uuid in args.gpu_uuids]
+
+    compute_caps = {row["compute_capability"] for row in selected}
+    if len(compute_caps) != 1:
+        raise ValueError(f"selected GPUs have different compute capabilities: {compute_caps}")
+    detected_arch = next(iter(compute_caps)).replace(".", "")
+    configured_arch = os.environ.get("YIGRAPH_CUDA_ARCH")
+    if configured_arch and configured_arch != detected_arch:
+        raise ValueError(
+            f"YIGRAPH_CUDA_ARCH={configured_arch} does not match GPU architecture {detected_arch}"
+        )
+    os.environ["YIGRAPH_CUDA_ARCH"] = detected_arch
+    if args.physical_sm_count <= 0:
+        args.physical_sm_count = _detect_sm_count(selected[0]["uuid"])
+    return selected
 
 
 def _nvidia_compute_apps() -> list[dict[str, Any]]:
@@ -695,13 +821,13 @@ def _nvidia_compute_apps() -> list[dict[str, Any]]:
     return rows
 
 
-def _assert_whole_gpus_idle(gpu_uuids: list[str]) -> None:
+def _assert_gpus_idle(gpu_uuids: list[str]) -> None:
     busy = [
         row for row in _nvidia_compute_apps() if row["gpu_uuid"] in set(gpu_uuids)
     ]
     if busy:
         raise RuntimeError(
-            "whole-GPU Figure 1 requires all assigned GPUs to be free; "
+            "Figure 1 requires all assigned GPUs to be free before each case; "
             f"found compute clients: {busy}"
         )
 
@@ -727,9 +853,14 @@ def _run_case(
     (case_dir / "coordination").mkdir()
     gate_file = case_dir / "coordination/start-gate.json"
 
+    assigned_gpu_uuids = (
+        list(args.gpu_uuids)
+        if args.resource_mode == "whole-gpu"
+        else [args.gpu_uuid]
+    )
+    _assert_gpus_idle(assigned_gpu_uuids)
     if args.resource_mode == "whole-gpu":
-        _assert_whole_gpus_idle(args.gpu_uuids)
-        cpus_by_group = _whole_gpu_cpu_groups(case.users)
+        cpus_by_group = _whole_gpu_cpu_groups(case.users, args.cpu_topology)
         gpu_assignments = _whole_gpu_assignments(case.users, args.gpu_uuids)
         groups = []
         for index, (cpus, assigned) in enumerate(
@@ -755,7 +886,7 @@ def _run_case(
                 )
             )
     else:
-        cpus_by_group = _balanced_cpu_groups(case.users)
+        cpus_by_group = _balanced_cpu_groups(case.users, args.cpu_topology)
         percent = 100 // case.users
         groups = [
             GroupSpec(
@@ -902,6 +1033,12 @@ def _run_case(
                 "512",
                 "--model",
                 args.model,
+                "--embed-model",
+                str(args.embed_model),
+                "--amlsim-accounts",
+                str(args.amlsim_accounts),
+                "--amlsim-transactions",
+                str(args.amlsim_transactions),
                 "--ollama-port",
                 str(group.ollama_port),
                 "--ollama-num-gpu",
@@ -1140,22 +1277,27 @@ def _ollama_model_artifact(models: Path, model: str) -> dict[str, Any]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
-    parser.add_argument("--stage", choices=("smoke", "precheck", "formal"), required=True)
+    parser.add_argument(
+        "--stage",
+        choices=("check", "select", "run"),
+        required=True,
+        help="check the setup, select a static placement, or run the measured cases",
+    )
     parser.add_argument("--users", type=_csv_ints, default=[1, 2, 4])
     parser.add_argument("--repeats", type=int, default=3)
-    parser.add_argument("--smoke-requests", type=int, default=3)
-    parser.add_argument("--smoke-users", type=int, choices=(1, 2, 4), default=2)
+    parser.add_argument("--check-requests", type=int, default=3)
+    parser.add_argument("--check-users", type=int, choices=(1, 2, 4), default=2)
     parser.add_argument(
-        "--smoke-strategy",
+        "--check-strategy",
         choices=("static", "agentic", "gust-style"),
         default="static",
     )
     parser.add_argument(
-        "--smoke-placement", choices=tuple(STATIC_PLACEMENTS), default="cg"
+        "--check-placement", choices=tuple(STATIC_PLACEMENTS), default="cg"
     )
-    parser.add_argument("--precheck-requests", type=int, default=FORMAL_REQUESTS_PER_USER)
+    parser.add_argument("--selection-requests", type=int, default=FORMAL_REQUESTS_PER_USER)
     parser.add_argument("--close-candidate-fraction", type=float, default=0.05)
-    parser.add_argument("--formal-requests", type=int, default=FORMAL_REQUESTS_PER_USER)
+    parser.add_argument("--run-requests", type=int, default=FORMAL_REQUESTS_PER_USER)
     parser.add_argument(
         "--resource-mode", choices=("mps", "whole-gpu"), default="mps"
     )
@@ -1163,10 +1305,34 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--gpu-uuids", type=_csv_strings, default=list(DEFAULT_GPU_UUIDS)
     )
-    parser.add_argument("--physical-sm-count", type=int, default=64)
+    parser.add_argument(
+        "--physical-sm-count",
+        type=int,
+        default=0,
+        help="zero auto-detects the selected GPU's SM count with PyTorch",
+    )
+    parser.add_argument(
+        "--cpu-ids",
+        default="auto",
+        help=(
+            "one hardware thread per physical core is selected automatically from "
+            "the current affinity; alternatively pass a list such as 0-47"
+        ),
+    )
     parser.add_argument("--workload", type=Path, default=DEFAULT_WORKLOAD)
     parser.add_argument("--snapshot", type=Path, default=DEFAULT_SNAPSHOT)
     parser.add_argument("--models", type=Path, default=DEFAULT_MODELS)
+    parser.add_argument("--embed-model", type=Path, default=DEFAULT_EMBED_MODEL)
+    parser.add_argument(
+        "--amlsim-accounts",
+        type=Path,
+        default=DEFAULT_AMLSIM_GRAPH / "accounts.csv",
+    )
+    parser.add_argument(
+        "--amlsim-transactions",
+        type=Path,
+        default=DEFAULT_AMLSIM_GRAPH / "transactions.csv",
+    )
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--base-ollama-port", type=int, default=11500)
     # The measured A/B/C/D calls fit in 8K.  Keeping the old 32K default would
@@ -1201,30 +1367,40 @@ def main() -> int:
     args = build_parser().parse_args()
     root = args.root.resolve()
     root.mkdir(parents=True, exist_ok=True)
-    for path in (args.workload, args.snapshot / "manifest.json", args.models):
+    for path in (
+        args.workload,
+        args.snapshot / "manifest.json",
+        args.models,
+        args.embed_model,
+        args.amlsim_accounts,
+        args.amlsim_transactions,
+    ):
         if not path.exists():
             raise SystemExit(f"missing required input: {path}")
     if any(n not in {1, 2, 4} for n in args.users):
         raise SystemExit("Figure 1 users must be drawn from 1,2,4")
     if any(n not in args.ollama_num_gpu_map for n in args.users):
         raise SystemExit("ollama-num-gpu-map is missing a requested N")
-    if args.resource_mode == "whole-gpu" and (
-        len(args.gpu_uuids) != 4 or len(set(args.gpu_uuids)) != 4
-    ):
-        raise SystemExit("whole-gpu mode requires exactly four distinct --gpu-uuids")
+    try:
+        args.cpu_topology = _cpu_topology(args.cpu_ids)
+        selected_gpu_inventory = _resolve_gpu_configuration(args)
+        for n in args.users:
+            _balanced_cpu_groups(n, args.cpu_topology)
+    except (RuntimeError, ValueError, subprocess.CalledProcessError) as exception:
+        raise SystemExit(f"resource discovery failed: {exception}") from exception
     if min(
         args.planner_num_predict,
         args.history_num_predict,
         args.final_answer_num_predict,
     ) <= 0:
         raise SystemExit("all LLM generation budgets must be positive")
-    if args.precheck_requests != FORMAL_REQUESTS_PER_USER:
+    if args.selection_requests != FORMAL_REQUESTS_PER_USER:
         raise SystemExit(
-            f"Figure 1 precheck is frozen at {FORMAL_REQUESTS_PER_USER} requests per user"
+            f"static selection is frozen at {FORMAL_REQUESTS_PER_USER} requests per user"
         )
-    if args.formal_requests != FORMAL_REQUESTS_PER_USER:
+    if args.run_requests != FORMAL_REQUESTS_PER_USER:
         raise SystemExit(
-            f"Figure 1 formal batch is frozen at {FORMAL_REQUESTS_PER_USER} requests per user"
+            f"measured runs are frozen at {FORMAL_REQUESTS_PER_USER} requests per user"
         )
     _validate_figure1_workload(args.workload)
 
@@ -1236,22 +1412,29 @@ def main() -> int:
         "gpu_partition": (
             "exclusive whole GPUs; MPS disabled"
             if args.resource_mode == "whole-gpu"
-            else "MPS active-thread percentage soft cap; MIG unavailable"
+            else (
+                "MPS active-thread percentage soft cap per CUDA client; "
+                "MIG is not enabled and GPU memory is not hard-partitioned"
+            )
         ),
         "nvidia_smi_at_manifest": _nvidia_snapshot(),
+        "selected_gpu_inventory": selected_gpu_inventory,
+        "cuda_arch": os.environ["YIGRAPH_CUDA_ARCH"],
         "physical_sm_count": args.physical_sm_count,
-        "cpu_physical_budget": (
-            list(range(0, 16)) + list(range(20, 36))
-            if args.resource_mode == "whole-gpu"
-            else list(range(32))
+        "cpu_selection": args.cpu_ids,
+        "cpu_topology": {
+            str(socket): list(cpus) for socket, cpus in args.cpu_topology.items()
+        },
+        "cpu_physical_budget": sorted(
+            cpu for cpus in args.cpu_topology.values() for cpu in cpus
         ),
         "cpu_groups": {
             str(n): [
                 list(group)
                 for group in (
-                    _whole_gpu_cpu_groups(n)
+                    _whole_gpu_cpu_groups(n, args.cpu_topology)
                     if args.resource_mode == "whole-gpu"
-                    else _balanced_cpu_groups(n)
+                    else _balanced_cpu_groups(n, args.cpu_topology)
                 )
             ]
             for n in args.users
@@ -1287,6 +1470,9 @@ def main() -> int:
         "history_num_predict": args.history_num_predict,
         "final_answer_num_predict": args.final_answer_num_predict,
         "workload": str(args.workload.resolve()),
+        "embedding_model": str(args.embed_model.resolve()),
+        "amlsim_accounts": str(args.amlsim_accounts.resolve()),
+        "amlsim_transactions": str(args.amlsim_transactions.resolve()),
         "workload_unit": "one natural-language question through complete answer",
         "formal_requests_per_user": FORMAL_REQUESTS_PER_USER,
         "formal_sessions_per_user": len(FROZEN_SESSION_TYPES),
@@ -1305,27 +1491,27 @@ def main() -> int:
     }
     _write_json(root / "manifest.json", manifest)
 
-    if args.stage == "smoke":
+    if args.stage == "check":
         cases = [
             _smoke_case(
-                args.smoke_requests,
-                args.smoke_users,
-                args.smoke_strategy,
-                args.smoke_placement,
+                args.check_requests,
+                args.check_users,
+                args.check_strategy,
+                args.check_placement,
             )
         ]
-    elif args.stage == "precheck":
-        cases = _precheck_cases(args.users, args.precheck_requests)
+    elif args.stage == "select":
+        cases = _precheck_cases(args.users, args.selection_requests)
     else:
         selected_path = root / "selected_static.json"
         if not selected_path.exists():
-            raise SystemExit(f"run precheck first: {selected_path}")
+            raise SystemExit(f"run --stage select first: {selected_path}")
         selected = {
             int(key): value
             for key, value in json.loads(selected_path.read_text(encoding="utf-8")).items()
         }
         cases = _formal_cases(
-            args.users, args.repeats, selected, args.formal_requests
+            args.users, args.repeats, selected, args.run_requests
         )
 
     runtime: MpsRuntime | WholeGpuRuntime
@@ -1349,11 +1535,11 @@ def main() -> int:
             )
         finally:
             runtime.stop()
-    if args.stage == "precheck":
+    if args.stage == "select":
         confirmations = _precheck_confirmation_cases(
             root,
             args.users,
-            args.precheck_requests,
+            args.selection_requests,
             args.close_candidate_fraction,
         )
         for case in confirmations:
@@ -1370,7 +1556,7 @@ def main() -> int:
                 )
             finally:
                 runtime.stop()
-    if args.stage == "precheck":
+    if args.stage == "select":
         selected = _select_precheck(root, args.users)
         print(f"selected static placements: {selected}", flush=True)
     _write_json(root / f"{args.stage}_completed.json", summaries)
